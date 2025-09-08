@@ -12,6 +12,7 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from google.auth.transport.requests import Request
+from google.auth.exceptions import RefreshError
 from tqdm import tqdm
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -24,23 +25,75 @@ MAX_RESULTS = 500
 GRACE_BUSINESS_DAYS_END = 7  # gracia SOLO al final del trimestre
 
 # ────────────────────────────────────────────────────────────────────────────────
-# Auth
+# Auth con auto-recuperación de token
 # ────────────────────────────────────────────────────────────────────────────────
 def get_gmail_service(credentials_path: str = "credentials.json", token_path: str = "token.json"):
+    """
+    Devuelve un servicio de Gmail listo para usar. Maneja automáticamente:
+      - token expirado o revocado (invalid_grant): borra token.json y re-autoriza.
+      - ausencia de refresh_token: fuerza flujo OAuth.
+    Siempre imprime mensajes claros con el código de error si algo falla.
+    """
+    def run_oauth_flow():
+        if not os.path.exists(credentials_path):
+            raise FileNotFoundError(
+                f"[AUTH] No se encontró {credentials_path}. Colócalo junto a main.py."
+            )
+        flow = InstalledAppFlow.from_client_secrets_file(credentials_path, SCOPES)
+        creds_local = flow.run_local_server(port=0)
+        with open(token_path, "w", encoding="utf-8") as token:
+            token.write(creds_local.to_json())
+        print("[AUTH] Autorización completada. Se generó token.json.")
+        return creds_local
+
+    # 1) Cargar token previo (si existe)
     creds = None
     if os.path.exists(token_path):
-        creds = Credentials.from_authorized_user_file(token_path, SCOPES)
+        try:
+            creds = Credentials.from_authorized_user_file(token_path, SCOPES)
+        except Exception as e:
+            print(f"[AUTH] token.json inválido o corrupto. Se reautorizará. Detalle: {e}")
+            try:
+                os.remove(token_path)
+            except Exception:
+                pass
+            creds = None
+
+    # 2) Validar/actualizar credenciales
     if not creds or not creds.valid:
+        # a) Tenemos refresh_token → intentar refrescar
         if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
+            try:
+                creds.refresh(Request())
+                print("[AUTH] Token refrescado correctamente.")
+            except RefreshError as e:
+                # Caso típico: invalid_grant (revocado/expirado)
+                err = getattr(e, "args", [""])[0]
+                print(f"[AUTH][ERROR] No se pudo refrescar token (posible 'invalid_grant'). "
+                      f"Se borrará token.json y se pedirá autorización de nuevo. Detalle: {err}")
+                try:
+                    if os.path.exists(token_path):
+                        os.remove(token_path)
+                except Exception:
+                    pass
+                creds = run_oauth_flow()
+            except Exception as e:
+                print(f"[AUTH][ERROR] Falló el refresco del token. Se reautorizará. Detalle: {e}")
+                try:
+                    if os.path.exists(token_path):
+                        os.remove(token_path)
+                except Exception:
+                    pass
+                creds = run_oauth_flow()
         else:
-            if not os.path.exists(credentials_path):
-                raise FileNotFoundError(f"No se encontró {credentials_path}. Ponlo en esta carpeta.")
-            flow = InstalledAppFlow.from_client_secrets_file(credentials_path, SCOPES)
-            creds = flow.run_local_server(port=0)
-        with open(token_path, "w", encoding="utf-8") as token:
-            token.write(creds.to_json())
-    return build("gmail", "v1", credentials=creds)
+            # b) No hay token/refresh → flujo OAuth completo
+            creds = run_oauth_flow()
+    # 3) Construir servicio
+    try:
+        service = build("gmail", "v1", credentials=creds)
+    except Exception as e:
+        raise RuntimeError(f"[AUTH][ERROR] No se pudo construir el servicio de Gmail. Detalle: {e}")
+    return service
 
 # ────────────────────────────────────────────────────────────────────────────────
 # Fechas/utilidades
@@ -102,24 +155,31 @@ def build_quarter_unread_query(sender: str) -> str:
     return " ".join(parts)
 
 # ────────────────────────────────────────────────────────────────────────────────
-# API: función pública para que el main “llame a la acción”
+# API pública
 # ────────────────────────────────────────────────────────────────────────────────
 def download_quarter_unread_pdfs(sender: str = DEFAULT_SENDER,
                                  dest_dir: str = DEFAULT_DEST_DIR,
                                  max_results: int = MAX_RESULTS) -> int:
     """
-    Descarga los PDFs adjuntos de correos NO LEÍDOS del remitente indicado,
-    dentro del trimestre actual + 7 días hábiles de gracia. Devuelve el número de PDFs descargados.
+    Descarga PDFs adjuntos de correos NO LEÍDOS del remitente indicado,
+    dentro del trimestre actual + 7 días hábiles de gracia. Devuelve # de PDFs descargados.
+    Maneja errores y muestra códigos/detalles.
     """
     os.makedirs(dest_dir, exist_ok=True)
-    service = get_gmail_service()
-    user = "me"
 
     try:
-        socket.setdefaulttimeout(30)  # evita bloqueos largos
+        socket.setdefaulttimeout(30)  # evita bloqueos largos de red
     except Exception:
         pass
 
+    # Servicio con auto-recuperación de token
+    try:
+        service = get_gmail_service()
+    except Exception as e:
+        print(f"[ERROR][SERVICE] No se pudo inicializar el servicio de Gmail. Detalle: {e}")
+        return 0
+
+    user = "me"
     query = build_quarter_unread_query(sender)
     print(f"Usando query: {query}")
 
@@ -135,7 +195,11 @@ def download_quarter_unread_pdfs(sender: str = DEFAULT_SENDER,
             ).execute()
             all_ids.extend([m["id"] for m in resp.get("messages", [])])
     except HttpError as e:
-        print(f"Error listando mensajes: {e}")
+        code = getattr(e, "status_code", None) or getattr(getattr(e, "resp", None), "status", "HTTP?")
+        print(f"[ERROR][LIST] No se pudieron listar los mensajes. HTTP {code}. Detalle: {e}")
+        return 0
+    except Exception as e:
+        print(f"[ERROR][LIST] Error inesperado al listar mensajes: {e}")
         return 0
 
     if not all_ids:
@@ -156,17 +220,18 @@ def download_quarter_unread_pdfs(sender: str = DEFAULT_SENDER,
                     msg = service.users().messages().get(userId=user, id=msg_id, format="full").execute()
                     break
                 except HttpError as e:
-                    if e.resp.status in (403, 429, 500, 503) and attempt < 2:
+                    code = getattr(e, "status_code", None) or getattr(getattr(e, "resp", None), "status", "HTTP?")
+                    if code in (403, 429, 500, 503) and attempt < 2:
                         wait = (attempt + 1) * 2
-                        tqdm.write(f"Rate/error {e.resp.status} al leer {msg_id}. Reintentando en {wait}s...")
+                        tqdm.write(f"[WARN][GET {code}] Reintentando {msg_id} en {wait}s…")
                         time.sleep(wait)
                         continue
                     else:
-                        tqdm.write(f"No se pudo leer mensaje {msg_id}: {e}")
+                        tqdm.write(f"[ERROR][GET {code}] No se pudo leer {msg_id}. Detalle: {e}")
                         errors += 1
                         break
                 except Exception as e:
-                    tqdm.write(f"Error inesperado leyendo {msg_id}: {e}")
+                    tqdm.write(f"[ERROR][GET] Excepción inesperada leyendo {msg_id}: {e}")
                     errors += 1
                     break
 
@@ -185,6 +250,7 @@ def download_quarter_unread_pdfs(sender: str = DEFAULT_SENDER,
                     if fname and fname.lower().endswith(".pdf"):
                         att_id = part.get("body", {}).get("attachmentId")
                         if att_id:
+                            # Descarga con reintentos y mensajes claros
                             for attempt in range(3):
                                 try:
                                     att = service.users().messages().attachments().get(
@@ -199,16 +265,17 @@ def download_quarter_unread_pdfs(sender: str = DEFAULT_SENDER,
                                         downloaded += 1
                                     break
                                 except HttpError as e:
-                                    if e.resp.status in (403, 429, 500, 503) and attempt < 2:
+                                    code = getattr(e, "status_code", None) or getattr(getattr(e, "resp", None), "status", "HTTP?")
+                                    if code in (403, 429, 500, 503) and attempt < 2:
                                         wait = (attempt + 1) * 2
-                                        tqdm.write(f"Rate/error {e.resp.status} bajando {fname}. Reintentando en {wait}s...")
+                                        tqdm.write(f"[WARN][ATT {code}] Reintentando {fname} en {wait}s…")
                                         time.sleep(wait)
                                         continue
                                     else:
-                                        tqdm.write(f"No se pudo descargar adjunto {fname} de {msg_id}: {e}")
+                                        tqdm.write(f"[ERROR][ATT {code}] No se pudo bajar {fname} de {msg_id}. Detalle: {e}")
                                         break
                                 except Exception as e:
-                                    tqdm.write(f"Error guardando adjunto {fname} de {msg_id}: {e}")
+                                    tqdm.write(f"[ERROR][ATT] Error guardando {fname} de {msg_id}: {e}")
                                     break
 
                     if mime.startswith("multipart/") and "parts" in part:
