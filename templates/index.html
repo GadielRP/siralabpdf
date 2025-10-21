@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gmail PDF Downloader – Web UI</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}" />
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <h1>Gmail PDF Downloader</h1>
+      <p class="subtitle">Run your quarter-unread PDF download and optional renaming from the browser.</p>
+    </header>
+
+    <section class="card">
+      <form action="{{ url_for('run') }}" method="post" class="form-grid">
+        <div class="form-row">
+          <label for="sender">Sender (from:)</label>
+          <input id="sender" name="sender" type="text" value="{{ default_sender|e }}" required />
+          <small class="hint">Example: siralab@conagua.gob.mx</small>
+        </div>
+
+        <div class="form-row">
+          <label for="dest">Destination folder</label>
+          <input id="dest" name="dest" type="text" value="{{ default_dest|e }}" required />
+          <small class="hint">PDFs will be saved here. The folder will be created if it doesn't exist.</small>
+        </div>
+
+        <div class="form-row inline">
+          <label class="checkbox">
+            <input id="skip_rename" name="skip_rename" type="checkbox" {% if request.form.get('skip_rename') or not executed %}{% endif %} />
+            <span>Skip rename &amp; organize step</span>
+          </label>
+        </div>
+
+        <div class="actions">
+          <button type="submit" class="btn">Run pipeline</button>
+        </div>
+      </form>
+    </section>
+
+    {% if executed %}
+      <section class="card">
+        <h2>Execution log</h2>
+        <pre class="log">{{ logs }}</pre>
+      </section>
+    {% endif %}
+
+    <footer class="footer">
+      <p>
+        Make sure <code>credentials.json</code> and (after first auth) <code>token.json</code> are present next to
+        <code>app.py</code>. Never commit these files to a public repo.
+      </p>
+    </footer>
+  </main>
+</body>
+</html>
